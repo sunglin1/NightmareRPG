@@ -31,13 +31,11 @@ void AEnemyAIController::Tick(float DeltaTime)
     // 플레이어가 없거나 적이 죽었다면 중단
     if (!Player || !Enemy || Enemy->GetIsDead())
     {
+        if (Enemy && !Enemy->GetIsDead())
+        {
+            Enemy->SetHasAggro(false);
+        }
         StopMovement();
-        return;
-    }
-
-    // 피격 경직 중에는 이동/공격 중단 (TakeDamage에서 이미 StopMovement 호출됨)
-    if (Enemy->IsStaggered())
-    {
         return;
     }
 
@@ -47,8 +45,24 @@ void AEnemyAIController::Tick(float DeltaTime)
         Player->GetActorLocation()
     );
 
-    // 1. 공격 범위 안에 있을 때
-    if (Distance <= Enemy->GetAttackRange())
+    // 감지(어그로) 상태 갱신 - 감지 거리 안이거나 한 번이라도 피격되었으면 true
+    Enemy->SetHasAggro(Distance <= DetectionRange || Enemy->IsProvoked());
+
+    // 피격 경직 중에는 이동/공격 중단 (TakeDamage에서 이미 StopMovement 호출됨)
+    if (Enemy->IsStaggered())
+    {
+        return;
+    }
+
+    // 공격(또는 포효) 모션 진행 중에는 이동/새 공격 중단 (기본 적은 항상 false)
+    if (Enemy->IsAttackInProgress())
+    {
+        StopMovement();
+        return;
+    }
+
+    // 1. 공격 가능 거리 안에 있을 때 (기본: AttackRange 이내)
+    if (Enemy->CanAttackAtDistance(Distance))
     {
         // 이동 중지
         StopMovement();

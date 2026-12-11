@@ -36,7 +36,11 @@
 			"Enabled": true
 		},
 		{
-			"Name": "ModelContextProtocol",
+			"Name": "Terminal",
+			"Enabled": true
+		},
+		{
+			"Name": "EditorToolset",
 			"Enabled": true
 		},
 		{
@@ -44,11 +48,7 @@
 			"Enabled": true
 		},
 		{
-			"Name": "Terminal",
-			"Enabled": true
-		},
-		{
-			"Name": "EditorToolset",
+			"Name": "ModelContextProtocol",
 			"Enabled": true
 		}
 	]

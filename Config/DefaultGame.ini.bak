@@ -1,0 +1,14 @@
+[/Script/EngineSettings.GeneralProjectSettings]
+ProjectID=3A346E9145CAEE466A239088F12EA2AE
+ProjectName=Third Person Game Template
+
+[ConsoleVariables]
+CommonUI.CheckKeyboardFocusAndParentage=1
+CommonUI.DisallowUserFocusedWidgetForPendingFocusRecipient=1
+CommonUI.FallbackToDesiredOnAutoRestoreFailure=1
+
+[/Script/MoviePlayer.MoviePlayerSettings]
+bWaitForMoviesToComplete=True
+bMoviesAreSkippable=False
++StartupMovies=Scene_1_09_Cinematic
+

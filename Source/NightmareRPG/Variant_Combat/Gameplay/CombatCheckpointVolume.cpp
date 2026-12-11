@@ -4,6 +4,8 @@
 #include "CombatCheckpointVolume.h"
 #include "CombatCharacter.h"
 #include "CombatPlayerController.h"
+#include "BelicaCharacter.h"
+#include "Engine/World.h"
 
 ACombatCheckpointVolume::ACombatCheckpointVolume()
 {
@@ -34,5 +36,39 @@ void ACombatCheckpointVolume::OnOverlap(UPrimitiveComponent* OverlappedComponent
 			PC->SetRespawnTransform(PlayerCharacter->GetActorTransform());
 		}
 
+	}
+
+	// Belica (LV_2 player): remember this checkpoint for death restarts
+	if (ABelicaCharacter* Belica = Cast<ABelicaCharacter>(OtherActor))
+	{
+		Belica->SetCheckpoint(this);
+	}
+}
+
+FTransform ACombatCheckpointVolume::GetPlayerSpawnTransform() const
+{
+	FVector Location = GetActorLocation();
+
+	// snap to the floor below the volume center so the capsule doesn't spawn in the air or the floor
+	FHitResult Hit;
+	FCollisionQueryParams Params(SCENE_QUERY_STAT(CheckpointFloor), false, this);
+	const FVector Start = Location + FVector(0.0f, 0.0f, 50.0f);
+	const FVector End = Location - FVector(0.0f, 0.0f, Box->GetScaledBoxExtent().Z + 500.0f);
+	if (GetWorld() && GetWorld()->LineTraceSingleByChannel(Hit, Start, End, ECC_WorldStatic, Params))
+	{
+		Location = Hit.ImpactPoint + FVector(0.0f, 0.0f, 100.0f);
+	}
+
+	return FTransform(FRotator(0.0f, GetActorRotation().Yaw, 0.0f), Location);
+}
+
+void ACombatCheckpointVolume::HandlePlayerRestored()
+{
+	for (AActor* Actor : ActorsToRemoveOnRestore)
+	{
+		if (IsValid(Actor))
+		{
+			Actor->Destroy();
+		}
 	}
 }

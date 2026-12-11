@@ -21,7 +21,17 @@ public:
 	/** Constructor */
 	ACombatCheckpointVolume();
 
+	/** Where a Belica player respawns when restarting from this checkpoint (floor under the volume center, volume yaw) */
+	FTransform GetPlayerSpawnTransform() const;
+
+	/** Called after a Belica player was restored at this checkpoint (removes ActorsToRemoveOnRestore) */
+	void HandlePlayerRestored();
+
 protected:
+
+	/** Actors removed when the level is restarted from this checkpoint (e.g. enemies already cleared before it) */
+	UPROPERTY(EditInstanceOnly, BlueprintReadOnly, Category = "Checkpoint")
+	TArray<TObjectPtr<AActor>> ActorsToRemoveOnRestore;
 
 	/** Handles overlaps with the box volume */
 	UFUNCTION()

@@ -25,7 +25,8 @@ AAmmoPickup::AAmmoPickup()
 	Mesh->SetupAttachment(RootComponent);
 	Mesh->SetCollisionEnabled(ECollisionEnabled::QueryOnly);
 	Mesh->SetCollisionResponseToAllChannels(ECR_Ignore);
-	Mesh->SetCollisionResponseToChannel(ECC_Visibility, ECR_Block);
+	// 탄약 상자가 사격 / 레이저 조준 트레이스(ECC_Visibility)를 막지 않도록 무시
+	Mesh->SetCollisionResponseToChannel(ECC_Visibility, ECR_Ignore);
 
 	// 벙커 에셋팩의 탄약 상자 메시를 기본값으로 사용
 	static ConstructorHelpers::FObjectFinder<UStaticMesh> BoxMesh(
@@ -220,14 +221,28 @@ bool AAmmoPickup::Collect(ABelicaCharacter* Collector)
 		return false;
 	}
 
-	bCollected = true;
-	Collector->AddReserveAmmo(AmmoAmount);
+	// 예비 탄약 한도(MaxReserveAmmo)까지 실제로 들어간 양만 상자에서 차감
+	const int32 Added = Collector->AddReserveAmmo(AmmoAmount);
+	if (Added <= 0)
+	{
+		return false;
+	}
+	AmmoAmount -= Added;
 
 	if (PickupSound)
 	{
 		UGameplayStatics::PlaySoundAtLocation(this, PickupSound, GetActorLocation());
 	}
 
+	if (AmmoAmount > 0)
+	{
+		// 남은 탄약이 있으면 상자를 유지 (프롬프트는 "가득 참"으로 갱신)
+		UE_LOG(LogTemp, Log, TEXT("%s: took %d ammo, %d left in box"), *GetName(), Added, AmmoAmount);
+		AmmoPickupPrompt::Show(Collector);
+		return false;
+	}
+
+	bCollected = true;
 	SetActorHiddenInGame(true);
 	SetActorEnableCollision(false);
 	Destroy();

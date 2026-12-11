@@ -46,6 +46,20 @@ public:
     // 한 번이라도 피격되면 감지 거리 밖에서도 플레이어를 추적
     bool IsProvoked() const { return bProvoked; }
 
+    // ===== AI 확장 훅 (기본 구현 = 기존 동작 그대로, 파생 클래스에서만 재정의) =====
+
+    // 이 거리에서 공격을 시작할 수 있는지 (기본: AttackRange 이내)
+    virtual bool CanAttackAtDistance(float Distance) const { return Distance <= AttackRange; }
+
+    // 공격 모션 진행 중이면 AI가 이동/새 공격을 하지 않음 (기본: 항상 false)
+    virtual bool IsAttackInProgress() const { return false; }
+
+    // 감지(어그로) 상태. AIController가 매 Tick 갱신, false→true 전환 시 OnAggroAcquired 호출
+    void SetHasAggro(bool bNewAggro);
+
+    UFUNCTION(BlueprintPure, Category = "Enemy State")
+    bool GetHasAggro() const { return bHasAggro; }
+
     // 사망 시 호출 (구역 진행 SectionProgression 등이 구독)
     UPROPERTY(BlueprintAssignable, Category = "Enemy State")
     FOnEnemyBaseDied OnEnemyDied;
@@ -100,6 +114,23 @@ protected:
     UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Enemy Hit Feedback")
     TObjectPtr<USoundBase> DeathSound;
 
+    // 감지(어그로) 획득 시 재생되는 사운드 (false→true 전환 시)
+    UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Enemy Aggro")
+    TObjectPtr<USoundBase> AggroSound;
+
+    // 감지를 잃었다 다시 얻을 때 AggroSound가 반복되기까지 최소 간격 (초)
+    UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Enemy Aggro", meta = (ClampMin = "0"))
+    float AggroSoundCooldown = 8.f;
+
+    // 피격 모션/경직이 다시 걸리기까지의 최소 간격 (초). 0 = 매 피격마다 (기존 동작, 보스 기본값)
+    UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Enemy Hit Feedback", meta = (ClampMin = "0"))
+    float HitReactCooldown = 0.f;
+
+    // false = 슈퍼아머: 피격 시 데미지/플래시/사운드/이펙트만 적용하고
+    // 피격 몽타주·경직·이동 중단·넉백은 걸지 않음 (보스)
+    UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Enemy Hit Feedback")
+    bool bHitReactsEnabled = true;
+
     // 사망 애니메이션이 끝난 뒤 시체가 남아 있는 시간 (초). 이후 액터 제거
     UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Enemy Hit Feedback")
     float CorpseLifetime = 1.5f;
@@ -123,6 +154,19 @@ protected:
 
     UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Enemy State")
     bool bProvoked = false;
+
+    // 플레이어 감지 여부 (AIController가 갱신). 애님 블루프린트에서 읽기 가능
+    UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Enemy State")
+    bool bHasAggro = false;
+
+    // 마지막 AggroSound 재생 시각 (쿨다운용, 음수 = 아직 재생 안 함)
+    float LastAggroSoundTime = -1000.f;
+
+    // 감지가 새로 시작될 때 1회 호출 (기본: 아무것도 하지 않음)
+    virtual void OnAggroAcquired() {}
+
+    // 생존 상태에서 피격 시 피격 모션 재생 (기본: HitMontages 중 랜덤)
+    virtual void PlayHitReaction(const FVector& ShotDirection);
 
     // 랜덤 공격 애니메이션
     UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Enemy Animation")
@@ -151,8 +195,11 @@ protected:
         const TArray<TObjectPtr<UAnimMontage>>& Montages
     );
 
-private:
+    // 이 시각까지 AI 이동/공격 정지 (피격 경직, 보스 기절 등)
     float StaggerEndTime = -1.f;
+
+private:
+    float LastHitReactTime = -1000.f;
     FTimerHandle FreezeCorpseTimerHandle;
     FTimerHandle HitFlashTimerHandle;
 

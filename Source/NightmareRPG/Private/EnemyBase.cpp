@@ -18,13 +18,8 @@ AEnemyBase::AEnemyBase()
 {
     PrimaryActorTick.bCanEverTick = false;
 
-    // 기본 피격 이펙트 (BP에서 교체 가능)
-    static ConstructorHelpers::FObjectFinder<UNiagaraSystem> DamageFX(
-        TEXT("/Game/_Reference/Variant_Combat/VFX/NS_Damage.NS_Damage"));
-    if (DamageFX.Succeeded())
-    {
-        HitEffect = DamageFX.Object;
-    }
+    // 피격 이펙트(HitEffect)는 기본값 nullptr — BP 기본값에서 지정.
+    // (생성자에서 NS_Damage(Stateless 이미터)를 로드하면 패키지 빌드 시작 시 크래시 발생)
 
     // 기본 피격 플래시 (빨간 반투명 오버레이, BP에서 교체 가능)
     static ConstructorHelpers::FObjectFinder<UMaterialInterface> HitFlashMat(
@@ -79,6 +74,33 @@ void AEnemyBase::Attack(AActor* Target)
         TEXT("Enemy Attack! Damage: %f"),
         AttackDamage
     );
+}
+
+void AEnemyBase::SetHasAggro(bool bNewAggro)
+{
+    if (bHasAggro == bNewAggro)
+    {
+        return;
+    }
+
+    bHasAggro = bNewAggro;
+
+    if (bHasAggro && !IsDead)
+    {
+        const float Now = GetWorld()->GetTimeSeconds();
+        if (AggroSound && Now - LastAggroSoundTime >= AggroSoundCooldown)
+        {
+            LastAggroSoundTime = Now;
+            UGameplayStatics::PlaySoundAtLocation(this, AggroSound, GetActorLocation());
+        }
+
+        OnAggroAcquired();
+    }
+}
+
+void AEnemyBase::PlayHitReaction(const FVector& ShotDirection)
+{
+    PlayRandomMontage(HitMontages);
 }
 
 bool AEnemyBase::IsStaggered() const
@@ -168,20 +190,28 @@ float AEnemyBase::TakeDamage(
     }
     else
     {
-        // 살아 있다면 피격 애니메이션 랜덤 재생 + 경직 + 넉백
-        PlayRandomMontage(HitMontages);
-
-        StaggerEndTime = GetWorld()->GetTimeSeconds() + HitStaggerTime;
-
-        if (AAIController* AIController = Cast<AAIController>(GetController()))
+        // 살아 있다면 피격 애니메이션 재생(기본: 랜덤) + 경직 + 넉백
+        // HitReactCooldown > 0 이면 그 시간 안의 연속 피격은 데미지/플래시만 받고
+        // 피격 모션·경직·넉백을 다시 걸지 않음 (연사로 인한 무한 경직 방지). 0 = 기존 동작
+        const float Now = GetWorld()->GetTimeSeconds();
+        if (bHitReactsEnabled && (HitReactCooldown <= 0.f || Now - LastHitReactTime >= HitReactCooldown))
         {
-            AIController->StopMovement();
-        }
+            LastHitReactTime = Now;
 
-        const FVector Push = ShotDirection.GetSafeNormal2D() * HitKnockback;
-        if (!Push.IsNearlyZero())
-        {
-            LaunchCharacter(Push, true, false);
+            PlayHitReaction(ShotDirection);
+
+            StaggerEndTime = Now + HitStaggerTime;
+
+            if (AAIController* AIController = Cast<AAIController>(GetController()))
+            {
+                AIController->StopMovement();
+            }
+
+            const FVector Push = ShotDirection.GetSafeNormal2D() * HitKnockback;
+            if (!Push.IsNearlyZero())
+            {
+                LaunchCharacter(Push, true, false);
+            }
         }
     }
 

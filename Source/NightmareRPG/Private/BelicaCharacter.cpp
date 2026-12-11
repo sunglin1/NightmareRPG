@@ -1,6 +1,10 @@
 #include "BelicaCharacter.h"
 #include "AmmoPickup.h"
 #include "EnemyBase.h"
+#include "BossEnemy.h"
+#include "CombatCheckpointVolume.h"
+#include "EngineUtils.h"
+#include "GameFramework/GameModeBase.h"
 #include "Kismet/GameplayStatics.h"
 #include "GameFramework/DamageType.h"
 #include "NiagaraFunctionLibrary.h"
@@ -27,6 +31,10 @@
 #include "Engine/World.h"
 #include "TimerManager.h"
 #include "UObject/UnrealType.h"
+#include "Components/CapsuleComponent.h"
+
+// 디버그 보스 워프용 가상 체크포인트 이름 (레벨 재시작 URL 옵션으로 전달)
+static const TCHAR* DebugBossWarpCheckpointName = TEXT("DebugBossWarp");
 
 ABelicaCharacter::ABelicaCharacter()
 {
@@ -116,6 +124,9 @@ void ABelicaCharacter::BeginPlay()
 	CurrentHealth = MaxHealth;
 	bIsPlayerDead = false;
 
+	// 0-2. 체크포인트에서 재시작한 경우 위치/탄약 복원
+	RestoreFromCheckpointOption();
+
 	// 1. HUD 생성 및 뷰포트 추가
 	if (HUDWidgetClass)
 	{
@@ -199,17 +210,13 @@ void ABelicaCharacter::Tick(float DeltaTime)
 		AimPitch = FMath::FInterpTo(AimPitch, TargetPitch, DeltaTime, LookInterpSpeed);
 	}
 
-	// 2. 조준 중일 때 weapon 소켓 -> 카메라 전방 5000 라인트레이스로 레이저 도트 위치 갱신
-	if (vIsAiming && GetMesh() && FollowCamera && LaserDot)
+	// 2. 조준 중일 때 사격과 동일한 카메라 조준선 트레이스로 레이저 도트 위치 갱신
+	//    (총구 소켓 기준 평행 트레이스는 숄더 오프셋만큼 실제 탄착점과 어긋났음)
+	if (vIsAiming && FollowCamera && LaserDot)
 	{
-		const FVector Start = GetMesh()->GetSocketLocation(TEXT("weapon"));
-		const FVector End = Start + (FollowCamera->GetForwardVector() * 5000.0f);
-
 		FHitResult HitResult;
-		FCollisionQueryParams Params;
-		Params.AddIgnoredActor(this);
-
-		const bool bHit = GetWorld()->LineTraceSingleByChannel(HitResult, Start, End, ECC_Visibility, Params);
+		FVector AimDir;
+		const bool bHit = TraceAim(WeaponRange, HitResult, AimDir);
 		LaserDot->SetVisibility(bHit);
 		if (bHit)
 		{
@@ -223,14 +230,7 @@ void ABelicaCharacter::Tick(float DeltaTime)
 	// 2-2. 피격 시 화면 가장자리 빨간 비네트 페이드아웃
 	UpdateDamageVignette(DeltaTime);
 
-	// 3. 질주 중 스태미나 소모 (초당 20)
-	if (IsSprint)
-	{
-		if (!ConsumeStamina(20.0f * DeltaTime))
-		{
-			StopSprint();
-		}
-	}
+	// 3. 질주 중 스태미나 소모 — 무한 질주를 위해 비활성화 (기존: 초당 20 소모, 부족 시 StopSprint)
 }
 
 void ABelicaCharacter::OnStartCrouch(float HalfHeightAdjust, float ScaledHalfHeightAdjust)
@@ -274,6 +274,12 @@ void ABelicaCharacter::TryApplyEnemyContactDamage(AActor* Other)
 
 	AEnemyBase* Enemy = Cast<AEnemyBase>(Other);
 	if (!Enemy || Enemy->GetIsDead())
+	{
+		return;
+	}
+
+	// 보스는 몸 접촉 데미지 없음 — 실제 공격 스윙/특수 공격으로만 데미지
+	if (Enemy->IsA<ABossEnemy>())
 	{
 		return;
 	}
@@ -383,7 +389,122 @@ void ABelicaCharacter::RestartCurrentLevel()
 {
 	// 현재 레벨(LV_2) 다시 로드. PIE 접두사(UEDPIE_0_)는 제거된 이름 사용
 	const FString LevelName = UGameplayStatics::GetCurrentLevelName(this, /*bRemovePrefixString=*/true);
-	UGameplayStatics::OpenLevel(this, FName(*LevelName));
+
+	// 체크포인트를 지났으면 URL 옵션으로 전달 → 새 레벨의 BeginPlay에서 복원
+	FString Options;
+	if (!CheckpointName.IsEmpty())
+	{
+		Options = FString::Printf(TEXT("Checkpoint=%s?CpAmmo=%d?CpReserve=%d"),
+			*CheckpointName, CheckpointAmmo, CheckpointReserve);
+	}
+	UGameplayStatics::OpenLevel(this, FName(*LevelName), true, Options);
+}
+
+void ABelicaCharacter::SetCheckpoint(AActor* CheckpointActor)
+{
+	if (!CheckpointActor || bIsPlayerDead)
+	{
+		return;
+	}
+
+	const bool bNewCheckpoint = CheckpointName != CheckpointActor->GetName();
+	CheckpointName = CheckpointActor->GetName();
+	CheckpointAmmo = CurrentAmmo;
+	CheckpointReserve = ReserveAmmo;
+
+	if (bNewCheckpoint)
+	{
+		UE_LOG(LogTemp, Log, TEXT("Checkpoint reached: %s (Ammo %d / Reserve %d)"),
+			*CheckpointName, CheckpointAmmo, CheckpointReserve);
+	}
+}
+
+void ABelicaCharacter::RestoreFromCheckpointOption()
+{
+	UWorld* World = GetWorld();
+	AGameModeBase* GameMode = World ? World->GetAuthGameMode() : nullptr;
+	if (!GameMode)
+	{
+		return;
+	}
+
+	const FString& Options = GameMode->OptionsString;
+	const FString SavedName = UGameplayStatics::ParseOption(Options, TEXT("Checkpoint"));
+	if (SavedName.IsEmpty())
+	{
+		return;
+	}
+
+	// 디버그 B키 워프 후 사망 → 같은 보스 아레나 앞 지점에서 체력/탄약 보충 후 재시작
+	if (SavedName == DebugBossWarpCheckpointName)
+	{
+		// 컨트롤러 빙의 이후 회전까지 맞도록 다음 틱에 워프
+		TWeakObjectPtr<ABelicaCharacter> WeakThis(this);
+		GetWorldTimerManager().SetTimerForNextTick([WeakThis]()
+		{
+			if (WeakThis.IsValid())
+			{
+				WeakThis->DebugWarpToBossArena();
+			}
+		});
+		return;
+	}
+
+	ACombatCheckpointVolume* Checkpoint = nullptr;
+	for (TActorIterator<ACombatCheckpointVolume> It(World); It; ++It)
+	{
+		if (It->GetName() == SavedName)
+		{
+			Checkpoint = *It;
+			break;
+		}
+	}
+	if (!Checkpoint)
+	{
+		UE_LOG(LogTemp, Warning, TEXT("Checkpoint '%s' not found in level. Starting from level start."), *SavedName);
+		return;
+	}
+
+	CurrentAmmo = FMath::Clamp(UGameplayStatics::GetIntOption(Options, TEXT("CpAmmo"), CurrentAmmo), 0, MaxAmmo);
+	ReserveAmmo = FMath::Clamp(UGameplayStatics::GetIntOption(Options, TEXT("CpReserve"), ReserveAmmo), 0, MaxReserveAmmo);
+
+	const FTransform Spawn = Checkpoint->GetPlayerSpawnTransform();
+	SetActorLocationAndRotation(Spawn.GetLocation(), Spawn.Rotator(), false, nullptr, ETeleportType::TeleportPhysics);
+
+	// 컨트롤러 빙의가 BeginPlay 이후일 수 있으므로 다음 틱에 카메라 방향도 맞춤
+	const FRotator SpawnRotation = Spawn.Rotator();
+	TWeakObjectPtr<ABelicaCharacter> WeakThis(this);
+	GetWorldTimerManager().SetTimerForNextTick([WeakThis, SpawnRotation]()
+	{
+		if (WeakThis.IsValid() && WeakThis->Controller)
+		{
+			WeakThis->Controller->SetControlRotation(SpawnRotation);
+		}
+	});
+
+	Checkpoint->HandlePlayerRestored();
+	SetCheckpoint(Checkpoint);
+
+	UE_LOG(LogTemp, Log, TEXT("Restarted at checkpoint %s (Ammo %d / Reserve %d)"), *SavedName, CurrentAmmo, ReserveAmmo);
+}
+
+bool ABelicaCharacter::TraceAim(float Range, FHitResult& OutHit, FVector& OutAimDir) const
+{
+	if (!FollowCamera)
+	{
+		return false;
+	}
+
+	// 숄더뷰 카메라 기준 조준선. 카메라와 캐릭터 사이의 물체(뒤쪽 벽 등)에 맞지 않도록
+	// 트레이스 시작점을 캐릭터 위치까지 앞으로 당김
+	const FVector CamLoc = FollowCamera->GetComponentLocation();
+	OutAimDir = FollowCamera->GetForwardVector();
+	const float DistToCharacter = FMath::Max(FVector::DotProduct(GetActorLocation() - CamLoc, OutAimDir), 0.0f);
+	const FVector Start = CamLoc + OutAimDir * DistToCharacter;
+	const FVector End = CamLoc + OutAimDir * Range;
+
+	FCollisionQueryParams Params(SCENE_QUERY_STAT(BelicaAim), /*bTraceComplex=*/false, this);
+	return GetWorld()->LineTraceSingleByChannel(OutHit, Start, End, ECC_Visibility, Params);
 }
 
 void ABelicaCharacter::UpdateHealthBar()
@@ -392,9 +513,24 @@ void ABelicaCharacter::UpdateHealthBar()
 	{
 		return;
 	}
-	if (UProgressBar* HealthBar = Cast<UProgressBar>(PlayerHUDWidget->GetWidgetFromName(TEXT("HealthBar"))))
+	// 좌상단 빨간 체력바(HP_Bar)만 표시/갱신
+	if (UProgressBar* HPBar = Cast<UProgressBar>(PlayerHUDWidget->GetWidgetFromName(TEXT("HP_Bar"))))
 	{
-		HealthBar->SetPercent(GetHealthPercent());
+		HPBar->SetVisibility(ESlateVisibility::Visible);
+		HPBar->SetPercent(GetHealthPercent());
+	}
+	if (UWidget* AmmoText = PlayerHUDWidget->GetWidgetFromName(TEXT("Text_Ammo")))
+	{
+		AmmoText->SetVisibility(ESlateVisibility::Visible);
+	}
+	// 좌하단 바(HealthBar) / 목표 패널 / 조작 안내는 항상 숨김
+	static const TCHAR* HiddenWidgets[] = { TEXT("HealthBar"), TEXT("Border_Objective"), TEXT("ControlsGuide") };
+	for (const TCHAR* Name : HiddenWidgets)
+	{
+		if (UWidget* W = PlayerHUDWidget->GetWidgetFromName(Name))
+		{
+			W->SetVisibility(ESlateVisibility::Collapsed);
+		}
 	}
 }
 
@@ -457,6 +593,55 @@ void ABelicaCharacter::SetupPlayerInputComponent(UInputComponent* PlayerInputCom
 		if (ReloadAction)
 			EnhancedInput->BindAction(ReloadAction, ETriggerEvent::Started, this, &ABelicaCharacter::Reload);
 	}
+
+#if !UE_BUILD_SHIPPING
+	// 디버그: B키 → 보스 아레나 앞으로 워프 (입력 에셋 없이 키 직접 바인딩)
+	PlayerInputComponent->BindKey(EKeys::B, IE_Pressed, this, &ABelicaCharacter::DebugWarpToBossArena);
+#endif
+}
+
+void ABelicaCharacter::DebugWarpToBossArena()
+{
+	if (bIsPlayerDead)
+	{
+		return;
+	}
+
+	// 바닥 위로 캡슐 높이만큼 띄워 배치 (바닥 트레이스 실패 시 지정 좌표 그대로)
+	FVector Location = DebugBossWarpLocation;
+	const float HalfHeight = GetCapsuleComponent() ? GetCapsuleComponent()->GetScaledCapsuleHalfHeight() : 96.0f;
+	FHitResult FloorHit;
+	FCollisionQueryParams Params(SCENE_QUERY_STAT(DebugBossWarpFloor), false, this);
+	if (GetWorld()->LineTraceSingleByChannel(FloorHit, Location + FVector(0.0f, 0.0f, 200.0f),
+		Location - FVector(0.0f, 0.0f, 1000.0f), ECC_Visibility, Params))
+	{
+		Location.Z = FloorHit.ImpactPoint.Z + HalfHeight + 2.0f;
+	}
+
+	const FRotator Facing(0.0f, DebugBossWarpYaw, 0.0f);
+	if (UCharacterMovementComponent* Move = GetCharacterMovement())
+	{
+		Move->StopMovementImmediately();
+	}
+	SetActorLocationAndRotation(Location, Facing, false, nullptr, ETeleportType::TeleportPhysics);
+	if (Controller)
+	{
+		Controller->SetControlRotation(Facing);
+	}
+
+	// 체력 / 탄약 보충
+	CurrentHealth = MaxHealth;
+	UpdateHealthBar();
+	bIsReloading = false;
+	CurrentAmmo = MaxAmmo;
+	ReserveAmmo = FMath::Clamp(DebugBossWarpReserveAmmo, 0, MaxReserveAmmo);
+
+	// 보스전에서 사망하면 이 지점에서 재시작 (RestoreFromCheckpointOption에서 처리)
+	CheckpointName = DebugBossWarpCheckpointName;
+	CheckpointAmmo = CurrentAmmo;
+	CheckpointReserve = ReserveAmmo;
+
+	UE_LOG(LogTemp, Log, TEXT("[Debug] Warped to boss arena (Ammo %d / Reserve %d)"), CurrentAmmo, ReserveAmmo);
 }
 
 void ABelicaCharacter::Move(const FInputActionValue& Value)
@@ -497,11 +682,9 @@ void ABelicaCharacter::ToggleCrouch()
 
 void ABelicaCharacter::StartSprint()
 {
-	if (ConsumeStamina(10.0f))
-	{
-		IsSprint = true;
-		GetCharacterMovement()->MaxWalkSpeed = 500.0f;
-	}
+	// 무한 질주: 시작 시 스태미나 비용(기존 10) 없이 항상 질주
+	IsSprint = true;
+	GetCharacterMovement()->MaxWalkSpeed = 500.0f;
 }
 
 void ABelicaCharacter::StopSprint()
@@ -535,6 +718,12 @@ void ABelicaCharacter::Fire()
 		return;
 	}
 
+	// 비조준(힙파이어) 사격 시 캐릭터를 카메라 방향으로 즉시 회전 → 등 뒤로 쏘는 현상 방지
+	if (!vIsAiming)
+	{
+		SetActorRotation(FRotator(0.0f, FollowCamera->GetForwardVector().Rotation().Yaw, 0.0f));
+	}
+
 	CurrentAmmo--;
 
 	if (FireMontage)
@@ -542,18 +731,9 @@ void ABelicaCharacter::Fire()
 		PlayAnimMontage(FireMontage);
 	}
 
-	// 숄더뷰 카메라 기준 조준선. 카메라와 캐릭터 사이의 물체(뒤쪽 벽 등)에 맞지 않도록
-	// 트레이스 시작점을 캐릭터 위치까지 앞으로 당김
-	const FVector CamLoc = FollowCamera->GetComponentLocation();
-	const FVector AimDir = FollowCamera->GetForwardVector();
-	const float DistToCharacter = FMath::Max(FVector::DotProduct(GetActorLocation() - CamLoc, AimDir), 0.0f);
-	const FVector Start = CamLoc + AimDir * DistToCharacter;
-	const FVector End = CamLoc + AimDir * WeaponRange;
-
 	FHitResult HitResult;
-	FCollisionQueryParams Params(SCENE_QUERY_STAT(BelicaFire), /*bTraceComplex=*/false, this);
-
-	if (!GetWorld()->LineTraceSingleByChannel(HitResult, Start, End, ECC_Visibility, Params))
+	FVector AimDir;
+	if (!TraceAim(WeaponRange, HitResult, AimDir))
 	{
 		return;
 	}
@@ -604,7 +784,11 @@ void ABelicaCharacter::Interact()
 	if (AAmmoPickup* Pickup = Cast<AAmmoPickup>(Target))
 	{
 		// Collect 중 충돌 해제 → EndOverlap에서 겹쳐 있는 다른 픽업으로 대상이 넘어갈 수 있음
-		Pickup->Collect(this);
+		// 일부만 획득해 상자가 남아 있으면(false) 대상을 유지해 다시 F로 주울 수 있게 함
+		if (!Pickup->Collect(this))
+		{
+			return;
+		}
 	}
 	else
 	{
@@ -656,7 +840,8 @@ void ABelicaCharacter::ApplyObjectiveToHUD()
 	}
 	if (UWidget* Border = PlayerHUDWidget->GetWidgetFromName(TEXT("Border_Objective")))
 	{
-		Border->SetVisibility(ESlateVisibility::HitTestInvisible);
+		// 목표 패널은 게임플레이 중 항상 숨김 (HP_Bar / Crosshair / HitMarker / DamageVignette만 표시)
+		Border->SetVisibility(ESlateVisibility::Collapsed);
 	}
 }
 

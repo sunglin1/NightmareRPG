@@ -88,6 +88,11 @@ public:
 	UFUNCTION(BlueprintPure, Category = "Health")
 	bool IsPlayerDead() const { return bIsPlayerDead; }
 
+	// 체크포인트 볼륨 진입 시 호출. 사망하면 레벨을 다시 열되 이 체크포인트에서 시작하고
+	// 진입 시점의 탄약(탄창/예비)을 복원한다.
+	UFUNCTION(BlueprintCallable, Category = "Checkpoint")
+	void SetCheckpoint(AActor* CheckpointActor);
+
 protected:
 	// --- 컴포넌트 ---
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Camera")
@@ -294,8 +299,35 @@ protected:
 	UFUNCTION(BlueprintImplementableEvent, Category = "Combat")
 	void OnEnemyHitConfirmed(AActor* Enemy, bool bKilled);
 
+	// --- 디버그: B키 보스전 워프 (Shipping 빌드에서는 키 바인딩 제외) ---
+	// LV_2 HP_06_PreBossAirlock 앞 / BossArena_EncounterTrigger 바깥 (바닥은 런타임 트레이스로 보정)
+	UPROPERTY(EditDefaultsOnly, Category = "Debug|Boss Warp")
+	FVector DebugBossWarpLocation = FVector(-18970.0f, 18057.0f, -40.0f);
+
+	// 보스 아레나 입구(문) 방향
+	UPROPERTY(EditDefaultsOnly, Category = "Debug|Boss Warp")
+	float DebugBossWarpYaw = -40.0f;
+
+	UPROPERTY(EditDefaultsOnly, Category = "Debug|Boss Warp", meta = (ClampMin = "0"))
+	int32 DebugBossWarpReserveAmmo = 120;
+
+	// B키: 보스 아레나 앞으로 이동 + 체력/탄약 보충 + 사망 시 이 지점에서 재시작
+	UFUNCTION(BlueprintCallable, Category = "Debug|Boss Warp")
+	void DebugWarpToBossArena();
+
 private:
 	void ApplyObjectiveToHUD();
+
+	// 카메라 조준선 트레이스 (사격과 레이저 도트가 같은 지점을 가리키도록 공용 사용)
+	bool TraceAim(float Range, FHitResult& OutHit, FVector& OutAimDir) const;
+
+	// 레벨 재시작 옵션(Checkpoint=...)이 있으면 해당 체크포인트에서 시작
+	void RestoreFromCheckpointOption();
+
+	// 현재 체크포인트 (액터 이름 + 진입 시점 탄약)
+	FString CheckpointName;
+	int32 CheckpointAmmo = -1;
+	int32 CheckpointReserve = -1;
 
 	// 적중 피드백 시작 / Tick에서 갱신
 	void TriggerHitFeedback(bool bKilled);
